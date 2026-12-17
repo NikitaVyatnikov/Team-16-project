@@ -1,0 +1,581 @@
+"""
+Интерактивный интерфейс ручной разметки
+
+⚠️ Примечание по запуску: Программа представляет собой локальный интерфейс tkinter. Для запуска на другом ПК необходимо указать свои пути к папке с фотографиями букетов (BOUQUETS_DIR), CSV-таблицам метаданных (CSV_DIR) и места сохранения (OUT_DIR).
+
+Назначение:
+После того как автоматическое создание новых вырезок скользящим окном показало низкую эффективность, был создан интерфейс для ручного создания вырезок.
+
+Результат применения:
+С помощью этого интерфейса было быстро сделано несколько тысяч новых качественных вырезок. Датасет увеличен примерно до 13000 примеров.
+"""
+
+import os
+import io
+import glob
+import json
+import platform
+import subprocess
+import pandas as pd
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from PIL import Image, ImageTk
+
+CLASS_NAMES = [
+    "00: Альстромерия", "01: Антирринум", "02: Хризантема", "03: Георгин", "04: Гвоздика",
+    "05: Эвкалипт", "06: Эустома", "07: Гортензия", "08: Лагурус", "09: Лимониум",
+    "10: Нерине", "11: Пион", "12: Ранункулюс", "13: Роза", "14: Тюльпан",
+    "15: Гербера", "16: Подсолнух", "17: Лилия", "18: Дельфиниум", "19: Маттиола",
+    "20: Гипсофила", "21: Хлопок", "22: Краспедия", "23: Протея", "24: Антуриум",
+    "25: Калла", "26: Гиперикум", "27: Нарцисс", "28: Анемона", "29: Эрингиум"
+]
+
+BOUQUETS_DIR = r"C:\Users\Никита\Desktop\my_folder\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\bouquets\train"
+CSV_DIR = r"C:\Users\Никита\Desktop\my_folder\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\archive\train_bouquet_membership_onehot"
+OUT_DIR = r"C:\Users\Никита\Desktop\my_folder\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\train_crop_bouquets"
+
+
+
+def copy_pil_image_to_clipboard(pil_img: Image.Image) -> bool:
+    sys_name = platform.system()
+    try:
+        if sys_name == "Windows":
+            import win32clipboard
+            output = io.BytesIO()
+            pil_img.convert("RGB").save(output, "BMP")
+            data = output.getvalue()[14:]
+            output.close()
+            win32clipboard.OpenClipboard()
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
+            win32clipboard.CloseClipboard()
+            return True
+        elif sys_name == "Darwin":
+            tmp_p = "/tmp/_clip_flower.png"
+            pil_img.save(tmp_p, "PNG")
+            subprocess.run(["osascript", "-e", f'set the clipboard to (read (POSIX file "{tmp_p}") as «class PNGf»)'], check=True)
+            return True
+        else:
+            buf = io.BytesIO()
+            pil_img.save(buf, "PNG")
+            subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png"], input=buf.getvalue(), check=True)
+            return True
+    except Exception as e:
+        print(f"Ошибка копирования в буфер обмена: {e}")
+        return False
+
+
+class LocalFastCropper:
+    def __init__(self, root, bouquets_dir, csv_dir, out_dir):
+        self.show_all_bqts = tk.BooleanVar(value=True)
+        self.root = root
+        self.root.title("Быстрый локальный разметчик координат + Ctrl+C (V3)")
+        self.root.geometry("1420x900")
+
+        self.bouquets_dir = bouquets_dir
+        self.csv_dir = csv_dir
+        self.out_dir = out_dir
+        os.makedirs(self.out_dir, exist_ok=True)
+
+        self.coords_csv_path = os.path.join(self.out_dir, "manual_crops_coords.csv")
+        self.del_json_path = os.path.join(self.out_dir, "deleted_existing_ids.json")
+
+        self.bqt_files = {}
+        for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.JPG", "*.JPEG", "*.PNG"):
+            for p in glob.glob(os.path.join(self.bouquets_dir, "**", ext), recursive=True):
+                stem = os.path.splitext(os.path.basename(p))[0].replace("bqt_", "")
+                self.bqt_files[stem] = p
+
+        self.bqt_to_classes = {}
+        self.existing_boxes = {}
+        self.new_boxes = {}
+        self.deleted_ids = set()
+        self.history = []
+        self.id_to_cls = {}
+
+        self._load_metadata()
+
+        self.selected_cls = 0
+        self.filtered_bqts = []
+        self.cur_idx = 0
+
+        self.cur_img_pil = None
+        self.tk_img = None
+        self.base_scale = 1.0
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.active_crop_pil = None
+
+        self.dragging = False
+        self.panning = False
+        self.start_x = 0
+        self.start_y = 0
+        self.pan_start_x = 0
+        self.pan_start_y = 0
+        self.temp_rect_ids = []
+
+        self.square_mode = tk.BooleanVar(value=True)
+        self.show_others = tk.BooleanVar(value=True)
+        self.delete_mode = tk.BooleanVar(value=False)
+
+        self._build_ui()
+        self._apply_class_filter()
+
+    def _load_metadata(self):
+        if os.path.exists(self.del_json_path):
+            with open(self.del_json_path, "r", encoding="utf-8") as f:
+                self.deleted_ids = set(json.load(f))
+
+        for fn in os.listdir(self.csv_dir):
+            if fn.endswith(".csv"):
+                df_tmp = pd.read_csv(os.path.join(self.csv_dir, fn))
+                id_c = df_tmp.columns[0]
+                t_c = next((c for c in ("target", "label", "class") if c in df_tmp.columns), None)
+                if t_c:
+                    for _, r in df_tmp.iterrows():
+                        try:
+                            self.id_to_cls[str(r[id_c])] = int(r[t_c])
+                        except Exception:
+                            pass
+
+        cb_path = os.path.join(self.csv_dir, "train_crop_bouquets.csv")
+        if os.path.exists(cb_path):
+            df_cb = pd.read_csv(cb_path)
+            id_c = df_cb.columns[0]
+            has_coords = all(k in df_cb.columns for k in ("x_min", "y_min", "x_max", "y_max"))
+            for _, r in df_cb.iterrows():
+                cid = str(r[id_c])
+                if cid in self.deleted_ids:
+                    continue
+                bqt = os.path.splitext(str(r["bouquet_id"]))[0].replace("bqt_", "")
+                c_idx = self.id_to_cls.get(cid, -1)
+                if c_idx == -1 and "_cls" in cid:
+                    try:
+                        c_idx = int(cid.split("_cls")[1][:2])
+                    except Exception:
+                        pass
+                if has_coords:
+                    box = [int(r["x_min"]), int(r["y_min"]), int(r["x_max"]), int(r["y_max"])]
+                    if box[2] > box[0] and box[3] > box[1]:
+                        self.existing_boxes.setdefault(bqt, []).append({"id": cid, "box": box, "cls_idx": c_idx})
+
+        mem_path = os.path.join(self.csv_dir, "train_bouquet_membership_onehot.csv")
+        if os.path.exists(mem_path):
+            df_mem = pd.read_csv(mem_path)
+            id_c = df_mem.columns[0]
+            cls_cols = list(df_mem.columns[-30:])
+            crop_to_bqt = {}
+            if os.path.exists(cb_path):
+                df_cb = pd.read_csv(cb_path)
+                for _, r in df_cb.iterrows():
+                    crop_to_bqt[str(r[df_cb.columns[0]])] = os.path.splitext(str(r["bouquet_id"]))[0].replace("bqt_", "")
+
+            for _, r in df_mem.iterrows():
+                cid = str(r[id_c])
+                bqt = crop_to_bqt.get(cid)
+                if not bqt and "bouquet_id" in df_mem.columns:
+                    bqt = os.path.splitext(str(r["bouquet_id"]))[0].replace("bqt_", "")
+                if not bqt:
+                    continue
+                present = {i for i, col in enumerate(cls_cols) if int(r[col]) == 1}
+                self.bqt_to_classes.setdefault(bqt, set()).update(present)
+
+        if os.path.exists(self.coords_csv_path):
+            df_log = pd.read_csv(self.coords_csv_path)
+            for _, r in df_log.iterrows():
+                bqt = str(r["bouquet_id"])
+                self.new_boxes.setdefault(bqt, []).append({
+                    "cid": str(r["id"]),
+                    "box": [int(r["x_min"]), int(r["y_min"]), int(r["x_max"]), int(r["y_max"])],
+                    "cls_idx": int(r["target"])
+                })
+
+    def _build_ui(self):
+        top = tk.Frame(self.root, bg="#22252a", pady=6, padx=10)
+        top.pack(side=tk.TOP, fill=tk.X)
+
+        tk.Label(top, text="Класс:", fg="white", bg="#22252a", font=("Arial", 10, "bold")).pack(side=tk.LEFT)
+        self.cls_combo = ttk.Combobox(top, values=CLASS_NAMES, state="readonly", width=21, font=("Arial", 10))
+        self.cls_combo.current(0)
+        self.cls_combo.pack(side=tk.LEFT, padx=6)
+        self.cls_combo.bind("<<ComboboxSelected>>", lambda e: self._apply_class_filter())
+
+        tk.Button(top, text="◀ Назад (A)", command=lambda: self._step(-1), bg="#3b4048", fg="white", padx=8).pack(side=tk.LEFT, padx=3)
+        tk.Button(top, text="Вперёд (D) ▶", command=lambda: self._step(1), bg="#3b4048", fg="white", padx=8).pack(side=tk.LEFT, padx=3)
+        tk.Button(top, text="↩ Отменить (Ctrl+Z)", command=self._undo_last, bg="#d35400", fg="white", padx=8).pack(side=tk.LEFT, padx=6)
+        tk.Button(top, text="📋 Копировать кроп (Ctrl+C)", command=self._copy_active_crop, bg="#27ae60", fg="white", padx=8).pack(side=tk.LEFT, padx=4)
+
+        tk.Checkbutton(top, text="Удаление (ЛКМ)", variable=self.delete_mode, fg="#ff7675", bg="#22252a", selectcolor="#3b4048").pack(side=tk.LEFT, padx=6)
+        tk.Checkbutton(top, text="Квадрат", variable=self.square_mode, fg="white", bg="#22252a", selectcolor="#3b4048").pack(side=tk.LEFT, padx=4)
+        tk.Checkbutton(top, text="Чужие", variable=self.show_others, command=self._redraw, fg="white", bg="#22252a", selectcolor="#3b4048").pack(side=tk.LEFT, padx=4)
+
+        tk.Checkbutton(
+            top, text="Все букеты", variable=self.show_all_bqts,
+            command=self._apply_class_filter, bg="#22252a", fg="#61dafb",
+            selectcolor="#22252a", font=("Arial", 10, "bold")
+            ).pack(side=tk.LEFT, padx=6)
+
+        self.status_label = tk.Label(top, text="Готово", fg="#61dafb", bg="#22252a", font=("Arial", 10, "bold"))
+        self.status_label.pack(side=tk.RIGHT, padx=8)
+
+        main_pane = tk.Frame(self.root, bg="#181a1f")
+        main_pane.pack(fill=tk.BOTH, expand=True)
+
+        self.canvas = tk.Canvas(main_pane, bg="#181a1f", cursor="crosshair", highlightthickness=0)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        right_panel = tk.Frame(main_pane, bg="#21252b", width=260, padx=10, pady=10)
+        right_panel.pack(side=tk.RIGHT, fill=tk.Y)
+        right_panel.pack_propagate(False)
+
+        tk.Label(right_panel, text="Активная вырезка", fg="white", bg="#21252b", font=("Arial", 11, "bold")).pack(pady=(0, 6))
+        self.preview_canvas = tk.Canvas(right_panel, width=224, height=224, bg="#181a1f", highlightbackground="#ffeaa7", highlightthickness=2)
+        self.preview_canvas.pack()
+        self.preview_tk = None
+
+        self.copy_msg = tk.Label(right_panel, text="Выдели область на фото,\nзатем нажми Ctrl + C,\nчтобы скопировать её\nв буфер обмена ПК.", fg="#abb2bf", bg="#21252b", justify=tk.CENTER, font=("Arial", 9))
+        self.copy_msg.pack(pady=10)
+
+        self.counters_label = tk.Label(right_panel, text="", fg="#98c379", bg="#21252b", justify=tk.LEFT, font=("Arial", 10))
+        self.counters_label.pack(side=tk.BOTTOM, anchor=tk.W, pady=10)
+
+        bot = tk.Frame(self.root, bg="#22252a", pady=4, padx=10)
+        bot.pack(side=tk.BOTTOM, fill=tk.X)
+        tk.Label(
+            bot,
+            text="ЛКМ: выделить (пишет только координаты) | Ctrl+C: скопировать картинку в буфер | ПКМ: удалить рамку | Колёсико: зум | Shift+ЛКМ: двигать | A/D: листать",
+            fg="#abb2bf", bg="#22252a", font=("Arial", 9)
+        ).pack(side=tk.LEFT)
+
+        self.canvas.bind("<ButtonPress-1>", self._on_mouse_down)
+        self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
+        self.canvas.bind("<ButtonPress-2>", self._on_pan_start)
+        self.canvas.bind("<B2-Motion>", self._on_pan_drag)
+        self.canvas.bind("<ButtonRelease-2>", self._on_pan_end)
+        self.canvas.bind("<Button-3>", self._on_right_click)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", self._on_wheel)
+        self.canvas.bind("<Button-5>", self._on_wheel)
+        self.canvas.bind("<Double-Button-1>", self._reset_zoom)
+        self.canvas.bind("<Configure>", lambda e: self._redraw())
+
+        self.root.bind("<KeyPress>", self._on_key_press)
+
+    def _on_key_press(self, event):
+        ctrl = (event.state & 0x4) != 0
+        if ctrl and event.keycode == 67:
+            self._copy_active_crop()
+            return
+        if ctrl and event.keycode == 90:
+            self._undo_last()
+            return
+        if event.keycode in (65, 37):
+            self._step(-1)
+        elif event.keycode in (68, 39):
+            self._step(1)
+
+    def _apply_class_filter(self):
+        self.selected_cls = self.cls_combo.current()
+        if self.show_all_bqts.get():
+            self.filtered_bqts = sorted(list(self.bqt_files.keys()))
+        else:
+            self.filtered_bqts = sorted([
+                bqt for bqt in self.bqt_files.keys()
+                if self.selected_cls in self.bqt_to_classes.get(bqt, set())
+            ])
+        self.cur_idx = 0
+        self._load_bouquet()
+
+
+    def _step(self, delta):
+        if self.filtered_bqts:
+            self.cur_idx = (self.cur_idx + delta) % len(self.filtered_bqts)
+            self._load_bouquet()
+
+    def _load_bouquet(self):
+        if not self.filtered_bqts:
+            return
+        bqt = self.filtered_bqts[self.cur_idx]
+        self.cur_img_pil = Image.open(self.bqt_files[bqt]).convert("RGB")
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._redraw()
+
+    def _reset_zoom(self, event=None):
+        self.zoom = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self._redraw()
+
+    def _on_wheel(self, event):
+        if self.cur_img_pil is None:
+            return
+        delta = event.delta if hasattr(event, "delta") and event.delta != 0 else (-120 if event.num == 5 else 120)
+        factor = 1.22 if delta > 0 else (1.0 / 1.22)
+        new_zoom = min(6.0, max(1.0, self.zoom * factor))
+        if new_zoom == 1.0:
+            self.zoom, self.pan_x, self.pan_y = 1.0, 0.0, 0.0
+        else:
+            self.pan_x = event.x - (event.x - self.pan_x) * (new_zoom / self.zoom)
+            self.pan_y = event.y - (event.y - self.pan_y) * (new_zoom / self.zoom)
+            self.zoom = new_zoom
+        self._redraw()
+
+    def _screen_to_orig(self, sx, sy):
+        iw, ih = self.cur_img_pil.size
+        s = self.base_scale * self.zoom
+        ox = int(round((sx - self.pan_x) / s))
+        oy = int(round((sy - self.pan_y) / s))
+        return max(0, min(iw, ox)), max(0, min(ih, oy))
+
+    def _orig_to_screen(self, ox, oy):
+        s = self.base_scale * self.zoom
+        return ox * s + self.pan_x, oy * s + self.pan_y
+
+    def _draw_contrast_rect(self, x1, y1, x2, y2, color, width, label=None):
+        self.canvas.create_rectangle(x1, y1, x2, y2, outline="black", width=width + 2)
+        self.canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=width)
+        if label:
+            self.canvas.create_rectangle(x1, y1 - 15, x1 + len(label) * 7 + 8, y1, fill="black", outline="")
+            self.canvas.create_text(x1 + 4, y1 - 8, text=label, fill=color, anchor=tk.W, font=("Arial", 8, "bold"))
+
+    def _redraw(self):
+        if self.cur_img_pil is None:
+            return
+        self.canvas.delete("all")
+        cw = max(self.canvas.winfo_width(), 200)
+        ch = max(self.canvas.winfo_height(), 200)
+        iw, ih = self.cur_img_pil.size
+
+        self.base_scale = min(cw / iw, ch / ih)
+        total_s = self.base_scale * self.zoom
+        nw, nh = max(1, int(iw * total_s)), max(1, int(ih * total_s))
+
+        if self.zoom == 1.0:
+            self.pan_x = (cw - nw) / 2.0
+            self.pan_y = (ch - nh) / 2.0
+
+        vis_x1, vis_y1 = self._screen_to_orig(0, 0)
+        vis_x2, vis_y2 = self._screen_to_orig(cw, ch)
+        if vis_x2 > vis_x1 and vis_y2 > vis_y1:
+            crop_vis = self.cur_img_pil.crop((vis_x1, vis_y1, vis_x2, vis_y2))
+            dst_w = max(1, int((vis_x2 - vis_x1) * total_s))
+            dst_h = max(1, int((vis_y2 - vis_y1) * total_s))
+            px, py = self._orig_to_screen(vis_x1, vis_y1)
+            self.tk_img = ImageTk.PhotoImage(crop_vis.resize((dst_w, dst_h), Image.Resampling.BILINEAR))
+            self.canvas.create_image(px, py, anchor=tk.NW, image=self.tk_img)
+
+        bqt = self.filtered_bqts[self.cur_idx]
+        exist_cnt = 0
+        for b in self.existing_boxes.get(bqt, []):
+            is_tgt = (b["cls_idx"] == self.selected_cls)
+            if is_tgt:
+                exist_cnt += 1
+            if not is_tgt and not self.show_others.get():
+                continue
+            sx1, sy1 = self._orig_to_screen(b["box"][0], b["box"][1])
+            sx2, sy2 = self._orig_to_screen(b["box"][2], b["box"][3])
+            if is_tgt:
+                self._draw_contrast_rect(sx1, sy1, sx2, sy2, "#ffffff", 2, f"База cls{b['cls_idx']:02d}")
+            else:
+                self.canvas.create_rectangle(sx1, sy1, sx2, sy2, outline="#7f8c8d", width=1)
+
+        for nb in self.new_boxes.get(bqt, []):
+            sx1, sy1 = self._orig_to_screen(nb["box"][0], nb["box"][1])
+            sx2, sy2 = self._orig_to_screen(nb["box"][2], nb["box"][3])
+            self._draw_contrast_rect(sx1, sy1, sx2, sy2, "#ffeaa7", 3, f"НОВОЕ cls{nb['cls_idx']:02d}")
+
+        total_new = sum(len(v) for v in self.new_boxes.values())
+        self.status_label.config(text=f"Букет {self.cur_idx + 1}/{len(self.filtered_bqts)} [{bqt}] | В базе: {exist_cnt}")
+        self.counters_label.config(
+            text=f"Новых координат: {total_new}\nУдалено из базы: {len(self.deleted_ids)}\n\nФайлы в {self.out_dir}/:\n• manual_crops_coords.csv\n• deleted_existing_ids.json"
+        )
+
+    def _compute_screen_box(self, ex, ey):
+        x0, y0 = self.start_x, self.start_y
+        x1, y1 = ex, ey
+        if self.square_mode.get():
+            dx, dy = x1 - x0, y1 - y0
+            side = max(abs(dx), abs(dy))
+            x1 = x0 + (side if dx >= 0 else -side)
+            y1 = y0 + (side if dy >= 0 else -side)
+        return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+    def _on_pan_start(self, event):
+        self.panning = True
+        self.pan_start_x = event.x - self.pan_x
+        self.pan_start_y = event.y - self.pan_y
+
+    def _on_pan_drag(self, event):
+        if self.panning:
+            self.pan_x = event.x - self.pan_start_x
+            self.pan_y = event.y - self.pan_start_y
+            self._redraw()
+
+    def _on_pan_end(self, event):
+        self.panning = False
+
+    def _on_mouse_down(self, event):
+        if (event.state & 0x1) != 0:
+            self._on_pan_start(event)
+            return
+        if self.delete_mode.get():
+            self._try_delete_at(event.x, event.y)
+            return
+        self.start_x, self.start_y = event.x, event.y
+        self.dragging = True
+
+    def _on_mouse_drag(self, event):
+        if self.panning:
+            self._on_pan_drag(event)
+            return
+        if not self.dragging:
+            return
+        for tid in self.temp_rect_ids:
+            self.canvas.delete(tid)
+        bx1, by1, bx2, by2 = self._compute_screen_box(event.x, event.y)
+        self.temp_rect_ids = [
+            self.canvas.create_rectangle(bx1, by1, bx2, by2, outline="black", width=4),
+            self.canvas.create_rectangle(bx1, by1, bx2, by2, outline="#00cec9", width=2, dash=(5, 3))
+        ]
+
+    def _on_mouse_up(self, event):
+        if self.panning:
+            self._on_pan_end(event)
+            return
+        if not self.dragging:
+            return
+        self.dragging = False
+        for tid in self.temp_rect_ids:
+            self.canvas.delete(tid)
+        self.temp_rect_ids = []
+
+        bx1, by1, bx2, by2 = self._compute_screen_box(event.x, event.y)
+        ox1, oy1 = self._screen_to_orig(bx1, by1)
+        ox2, oy2 = self._screen_to_orig(bx2, by2)
+        if (ox2 - ox1) < 20 or (oy2 - oy1) < 20:
+            return
+
+        self._add_new_coord(ox1, oy1, ox2, oy2)
+        self._redraw()
+
+    def _set_preview_and_copy(self, x1, y1, x2, y2):
+        self.active_crop_pil = self.cur_img_pil.crop((x1, y1, x2, y2))
+        prev_small = self.active_crop_pil.resize((224, 224), Image.Resampling.LANCZOS)
+        self.preview_tk = ImageTk.PhotoImage(prev_small)
+        self.preview_canvas.delete("all")
+        self.preview_canvas.create_image(0, 0, anchor=tk.NW, image=self.preview_tk)
+        self.copy_msg.config(text="Вырезка готова!\nНажми Ctrl + C,\nчтобы скопировать её\nв буфер обмена.", fg="#ffeaa7")
+
+    def _copy_active_crop(self):
+        if self.active_crop_pil is None:
+            return
+        ok = copy_pil_image_to_clipboard(self.active_crop_pil)
+        if ok:
+            self.copy_msg.config(text="✅ Скопировано в буфер!\nВставляй через Ctrl + V", fg="#2ecc71")
+        else:
+            self.copy_msg.config(text="⚠️ Не удалось скопировать\n(проверь pip install pywin32)", fg="#ff7675")
+
+    def _add_new_coord(self, x1, y1, x2, y2):
+        bqt = self.filtered_bqts[self.cur_idx]
+        c_idx = self.selected_cls
+        idx_num = len(self.new_boxes.get(bqt, []))
+        existing_cids = {x["cid"] for x in self.new_boxes.get(bqt, [])}
+        cid = f"manual_{bqt}_{idx_num}_cls{c_idx:02d}"
+        while cid in existing_cids:
+            idx_num += 1
+            cid = f"manual_{bqt}_{idx_num}_cls{c_idx:02d}"
+
+        item = {"cid": cid, "box": [x1, y1, x2, y2], "cls_idx": c_idx}
+        self.new_boxes.setdefault(bqt, []).append(item)
+        self.history.append(('add', bqt, item))
+        self._flush_coords()
+        self._set_preview_and_copy(x1, y1, x2, y2)
+
+    def _on_right_click(self, event):
+        self._try_delete_at(event.x, event.y)
+
+    def _try_delete_at(self, sx, sy):
+        bqt = self.filtered_bqts[self.cur_idx]
+        ox, oy = self._screen_to_orig(sx, sy)
+
+        n_list = self.new_boxes.get(bqt, [])
+        for i in range(len(n_list) - 1, -1, -1):
+            x1, y1, x2, y2 = n_list[i]["box"]
+            if x1 <= ox <= x2 and y1 <= oy <= y2:
+                removed = n_list.pop(i)
+                self.history.append(('del_new', bqt, removed))
+                self._flush_coords()
+                self._redraw()
+                return
+
+        e_list = self.existing_boxes.get(bqt, [])
+        for i in range(len(e_list) - 1, -1, -1):
+            b = e_list[i]
+            if b["cls_idx"] != self.selected_cls and not self.show_others.get():
+                continue
+            x1, y1, x2, y2 = b["box"]
+            if x1 <= ox <= x2 and y1 <= oy <= y2:
+                removed = e_list.pop(i)
+                self.deleted_ids.add(removed["id"])
+                self.history.append(('del_exist', bqt, removed))
+                self._flush_deleted()
+                self._redraw()
+                return
+
+    def _undo_last(self):
+        if not self.history:
+            return
+        act, bqt, item = self.history.pop()
+        if act == 'add':
+            if bqt in self.new_boxes:
+                self.new_boxes[bqt] = [x for x in self.new_boxes[bqt] if x["cid"] != item["cid"]]
+            self._flush_coords()
+        elif act == 'del_new':
+            self.new_boxes.setdefault(bqt, []).append(item)
+            self._flush_coords()
+        elif act == 'del_exist':
+            self.deleted_ids.discard(item["id"])
+            self.existing_boxes.setdefault(bqt, []).append(item)
+            self._flush_deleted()
+
+        if bqt in self.filtered_bqts:
+            self.cur_idx = self.filtered_bqts.index(bqt)
+            self._load_bouquet()
+
+    def _flush_coords(self):
+        rows = []
+        for bqt, items in self.new_boxes.items():
+            for it in items:
+                x1, y1, x2, y2 = it["box"]
+                rows.append({
+                    "id": it["cid"],
+                    "bouquet_id": bqt,
+                    "target": it["cls_idx"],
+                    "x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2
+                })
+        pd.DataFrame(rows, columns=["id", "bouquet_id", "target", "x_min", "y_min", "x_max", "y_max"]).to_csv(self.coords_csv_path, index=False)
+
+    def _flush_deleted(self):
+        with open(self.del_json_path, "w", encoding="utf-8") as f:
+            json.dump(sorted(list(self.deleted_ids)), f, indent=2)
+
+
+def main():
+    root = tk.Tk()
+    b_dir = BOUQUETS_DIR if os.path.isdir(BOUQUETS_DIR) else filedialog.askdirectory(title="Выбери папку с полными фото букетов")
+    if not b_dir:
+        return
+    c_dir = CSV_DIR if os.path.isdir(CSV_DIR) else filedialog.askdirectory(title="Выбери папку с CSV-таблицами (train_crop_bouquets.csv и др.)")
+    if not c_dir:
+        return
+
+    LocalFastCropper(root, b_dir, c_dir, OUT_DIR)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
