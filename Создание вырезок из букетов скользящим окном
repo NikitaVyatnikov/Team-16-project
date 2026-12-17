@@ -1,0 +1,466 @@
+"""
+Модель делает вырезки из букетов скользящим окном
+
+⚠️ Примечание: Скрипт сохранён как исследовательский артефакт первого этапа; запуск без наличия нужных путей к датасетам Kaggle и весам модели не сработает.
+
+Назначение:
+Программа автоматического создания дополнительных примеров для датасета из полных фотографий букетов с помощью предварительно обученной на изначальном датасете модели RepVGGA1.
+
+Как работает алгоритм:
+1. Генерация сетки окон и отсев известных объектов:
+	• Фотография букета сканируется окнами 5 масштабов (160–400 px) с шагом 32% от размера окна.
+	• С помощью torchvision.ops.box_iou мгновенно отбрасываются все окна, пересекающиеся с уже размеченными ранее цветками этого букета.
+2. Группировка по размерам и GPU-фильтр резкости:
+	• Оставшиеся рамки группируются по одинаковому размеру для пакетного ресайза в 256×256.
+	• Отсеиваются однотонные фоновые куски, размытые фрагменты и обрезанные по краям бутоны.
+3. Проверка моделью:
+	• Прошедшие фильтр вырезки проходят батчами через модель RepVGGA1 (оригинал и горизонтальное отражение).
+4. Фильтрация с учётом состава букета и уверенности:
+	• Используется информация о присутствии вида в конкретном букете: для подтверждённых в букете видов применяются более мягкие пороги уверенности, а для неподтверждённых — строгие.
+
+Выводы по итогам эксперимента:
+Несмотря на многоуровневую систему фильтрации, последующая ручная проверка новых вырезок показала недостатки:
+• Ручная чистка сгенерированных вырезок занимала почти столько же времени, сколько разметка с нуля, но давала менее качественные данные.
+• Модель не могла найти много уникальных примеров и пропускала большинство цветов, а также часто ошибалась.
+"""
+
+
+import os
+import io
+import gc
+import glob
+import time
+import types
+import shutil
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+from torchvision.ops import box_iou
+from torchvision.transforms import v2
+from IPython.display import FileLink
+
+os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
+
+if not hasattr(torch, '_utils'):
+    torch._utils = types.SimpleNamespace(
+        _element_size=lambda dtype: torch.empty(0, dtype=dtype).element_size()
+    )
+
+OUT_REVIEW_DIR = '/kaggle/working/all_bouquets_candidates'
+OUT_TENSOR_PATH = '/kaggle/working/all_bouquets_candidates.pt'
+CHECKPOINT_PATH = '/kaggle/working/search_progress_ckpt.pt'
+
+WEAK_CLASSES = {0, 3, 6, 7, 8, 9, 11, 12, 14, 18, 22, 24, 25, 27}
+
+
+class RepVGGBlock(nn.Module):
+    def __init__(self, in_ch, out_ch, stride=1):
+        super().__init__()
+        self.act = nn.SiLU(inplace=True)
+        self.conv3x3 = nn.Sequential(nn.Conv2d(in_ch, out_ch, 3, stride, 1, bias=False), nn.BatchNorm2d(out_ch))
+        self.conv1x1 = nn.Sequential(nn.Conv2d(in_ch, out_ch, 1, stride, 0, bias=False), nn.BatchNorm2d(out_ch))
+        self.identity = nn.BatchNorm2d(in_ch) if (out_ch == in_ch and stride == 1) else None
+
+    def forward(self, x):
+        out = self.conv3x3(x) + self.conv1x1(x)
+        if self.identity is not None:
+            out = out + self.identity(x)
+        return self.act(out)
+
+
+class CustomRepVGGA1(nn.Module):
+    def __init__(self, num_classes=31, drop_rate=0.25):
+        super().__init__()
+        widths = (64, 128, 256, 512)
+        depths = (2, 4, 14, 1)
+        self.stage0 = RepVGGBlock(3, widths[0], stride=2)
+        self.stage1 = self._make_stage(widths[0], widths[0], depths[0], 2)
+        self.stage2 = self._make_stage(widths[0], widths[1], depths[1], 2)
+        self.stage3 = self._make_stage(widths[1], widths[2], depths[2], 2)
+        self.stage4 = self._make_stage(widths[2], widths[3], depths[3], 2)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.head = nn.Sequential(nn.Flatten(), nn.Dropout(drop_rate), nn.Linear(widths[3], num_classes))
+
+    def _make_stage(self, in_ch, out_ch, depth, stride):
+        layers = [RepVGGBlock(in_ch if i == 0 else out_ch, out_ch, stride if i == 0 else 1) for i in range(depth)]
+        return nn.Sequential(*layers)
+
+    def forward_features(self, x):
+        x = self.stage0(x)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.stage4(x)
+        return self.pool(x).flatten(1)
+
+    def forward(self, x):
+        return self.head(self.forward_features(x))
+
+
+def compute_iou(boxA, boxB):
+    xA = max(boxA[0], boxB[0])
+    yA = max(boxA[1], boxB[1])
+    xB = min(boxA[2], boxB[2])
+    yB = min(boxA[3], boxB[3])
+    inter = max(0, xB - xA) * max(0, yB - yA)
+    areaA = (boxA[2] - boxA[0]) * (boxA[3] - boxA[1])
+    areaB = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1])
+    return inter / float(areaA + areaB - inter + 1e-6)
+
+
+def filter_sharp_centered_gpu(crops_f32):
+    sat = (crops_f32.max(dim=1).values - crops_f32.min(dim=1).values).mean(dim=(1, 2))
+    std = crops_f32.std(dim=(1, 2, 3))
+
+    gray = crops_f32.mean(dim=1)
+    lap = (
+        gray[:, :-2, 1:-1] + gray[:, 2:, 1:-1] +
+        gray[:, 1:-1, :-2] + gray[:, 1:-1, 2:] - 4.0 * gray[:, 1:-1, 1:-1]
+    )
+    lap_var = lap.var(dim=(1, 2)) * 1000.0
+
+    _, _, H, W = crops_f32.shape
+    center = crops_f32[:, :, H // 4 : 3 * H // 4, W // 4 : 3 * W // 4]
+    center_sat = (center.max(dim=1).values - center.min(dim=1).values).mean(dim=(1, 2))
+
+    return (sat >= 0.05) & (std >= 0.06) & (lap_var >= 0.25) & (center_sat >= sat * 0.65)
+
+
+def main():
+    t0 = time.time()
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Устройство для потокового поиска без потерь: {device}")
+
+    ds_candidates = [os.path.dirname(p) for p in glob.glob('/kaggle/**/dataset.pt', recursive=True) if ('bg2' in p or 'final' in p)]
+    base_dir = sorted(ds_candidates, key=lambda x: 'bg2' in x, reverse=True)[0]
+
+    ckpt_paths = sorted(glob.glob('/kaggle/**/model_fold_*.pt', recursive=True))
+    bg2_ckpts = [p for p in ckpt_paths if 'bg2' in p]
+    if bg2_ckpts:
+        ckpt_paths = sorted(bg2_ckpts)
+    assert len(ckpt_paths) > 0, "Не найдены веса model_fold_*.pt!"
+
+    models, means_t, stds_t = [], [], []
+    for p in ckpt_paths:
+        ck = torch.load(p, weights_only=False)
+        m = CustomRepVGGA1().to(device)
+        m.load_state_dict(ck['model_state_dict'])
+        m.eval()
+        models.append(m)
+        means_t.append(torch.tensor(ck['mean'], device=device, dtype=torch.float32).view(1, 3, 1, 1))
+        stds_t.append(torch.tensor(ck['std'], device=device, dtype=torch.float32).view(1, 3, 1, 1))
+
+    clean_data = torch.load(f'{base_dir}/dataset.pt', weights_only=False)
+    ref_imgs = clean_data['images']
+    ref_targets = clean_data['targets'].numpy()
+
+    conf_in_mem, conf_out_mem, max_quota = {}, {}, {}
+    for c in range(30):
+        cur_cnt = int((ref_targets == c).sum())
+        if cur_cnt < 130 or c in WEAK_CLASSES:
+            conf_in_mem[c] = 0.65
+            conf_out_mem[c] = 0.78
+            max_quota[c] = 350
+        elif cur_cnt < 240:
+            conf_in_mem[c] = 0.72
+            conf_out_mem[c] = 0.82
+            max_quota[c] = 220
+        else:
+            conf_in_mem[c] = 0.80
+            conf_out_mem[c] = 0.88
+            max_quota[c] = 100
+
+    ref_embs_by_cls = {}
+    with torch.inference_mode():
+        for c in range(30):
+            idx_c = np.where(ref_targets == c)[0]
+            embs = []
+            for i in range(0, len(idx_c), 128):
+                b_u8 = ref_imgs[idx_c[i:i+128]].to(device)
+                b_f32 = F.interpolate(b_u8.float() / 255.0, size=(256, 256), mode='bilinear', align_corners=False, antialias=True)
+                b_norm = (b_f32 - means_t[0]) / stds_t[0]
+                with torch.amp.autocast('cuda', enabled=(device.type == 'cuda')):
+                    e = F.normalize(models[0].forward_features(b_norm), dim=1)
+                embs.append(e.float().cpu())
+            ref_embs_by_cls[c] = torch.cat(embs, dim=0) if embs else torch.empty((0, 512))
+
+    del clean_data, ref_imgs
+    gc.collect()
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+
+    df_mem = pd.read_csv(f'{base_dir}/train_bouquet_membership_onehot.csv')
+    df_cb = pd.read_csv(f'{base_dir}/train_crop_bouquets.csv')
+    id_col = df_mem.columns[0]
+    cls_cols = list(df_mem.columns[-30:])
+
+    existing_boxes_map = {}
+    for _, r in df_cb.iterrows():
+        b_key = os.path.splitext(str(r['bouquet_id']))[0].replace('bqt_', '')
+        existing_boxes_map.setdefault(b_key, []).append(
+            (float(r['x_min']), float(r['y_min']), float(r['x_max']), float(r['y_max']))
+        )
+
+    df_merged = pd.merge(df_cb[[id_col, 'bouquet_id']], df_mem[[id_col] + cls_cols], on=id_col, how='inner')
+    df_unique_bqt = df_merged.groupby('bouquet_id')[cls_cols].max().reset_index()
+
+    bqt_train_dir = '/kaggle/input/datasets/konstantin291/bouquets/bouquets/train'
+    if not os.path.exists(bqt_train_dir):
+        bqt_train_dir = glob.glob('/kaggle/input/**/bouquets/train', recursive=True)[0]
+
+    valid_exts = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff'}
+    bqt_img_map = {}
+    for fn in os.listdir(bqt_train_dir):
+        stem, ext = os.path.splitext(fn)
+        if ext.lower() in valid_exts:
+            full_p = os.path.join(bqt_train_dir, fn)
+            bqt_img_map[stem] = full_p
+            bqt_img_map[stem.replace('bqt_', '')] = full_p
+
+    start_row = 0
+    collected = {c: [] for c in range(30)}
+    processed_bqts = 0
+    if os.path.exists(CHECKPOINT_PATH):
+        ckpt_state = torch.load(CHECKPOINT_PATH, weights_only=False)
+        start_row = int(ckpt_state['next_row'])
+        collected = ckpt_state['collected']
+        processed_bqts = int(ckpt_state['processed_bqts'])
+        print(f"Восстановлен прогресс: продолжаем со строки {start_row}/{len(df_unique_bqt)}")
+
+    scales = (160, 216, 272, 336, 400)
+    resize_256 = v2.Resize((256, 256), antialias=True)
+
+    with torch.inference_mode():
+        for row_idx in range(start_row, len(df_unique_bqt)):
+            row = df_unique_bqt.iloc[row_idx]
+            raw_bid = os.path.splitext(str(row.iloc[0]))[0]
+            clean_bid = raw_bid.replace('bqt_', '')
+            img_path = bqt_img_map.get(raw_bid) or bqt_img_map.get(clean_bid)
+            if not img_path:
+                continue
+
+            try:
+                im_pil = Image.open(img_path).convert('RGB')
+            except Exception:
+                continue
+
+            W, H = im_pil.size
+            if min(W, H) < 200:
+                continue
+
+            processed_bqts += 1
+            mem_vec = np.array([int(row[col]) for col in cls_cols], dtype=np.int32)
+            raw_old_boxes = existing_boxes_map.get(clean_bid, [])
+
+            cand_boxes = []
+            for win_sz in scales:
+                if win_sz > min(W, H):
+                    continue
+                step = max(32, int(win_sz * 0.32))
+                xs = list(range(0, W - win_sz + 1, step))
+                ys = list(range(0, H - win_sz + 1, step))
+                if xs[-1] != W - win_sz:
+                    xs.append(W - win_sz)
+                if ys[-1] != H - win_sz:
+                    ys.append(H - win_sz)
+                for y in ys:
+                    for x in xs:
+                        cand_boxes.append((x, y, x + win_sz, y + win_sz))
+
+            if not cand_boxes:
+                continue
+
+            boxes_t = torch.tensor(cand_boxes, dtype=torch.float32)
+            if raw_old_boxes:
+                old_boxes_t = torch.tensor(raw_old_boxes, dtype=torch.float32)
+                ious = box_iou(boxes_t, old_boxes_t)
+                keep_old = (ious.max(dim=1).values <= 0.25)
+                if not keep_old.any():
+                    continue
+                boxes_t = boxes_t[keep_old]
+
+            valid_crops_list, valid_boxes_list = [], []
+            all_boxes_int = boxes_t.int().tolist()
+
+            for start_idx in range(0, len(all_boxes_int), 128):
+                chunk_boxes = all_boxes_int[start_idx:start_idx + 128]
+                by_size = {}
+                for b in chunk_boxes:
+                    sz = b[2] - b[0]
+                    by_size.setdefault(sz, []).append(b)
+
+                for sz, b_group in by_size.items():
+                    t_grp = torch.stack([
+                        v2.functional.pil_to_tensor(im_pil.crop(tuple(b)))
+                        for b in b_group
+                    ]).to(device)
+                    c_chunk = resize_256(t_grp).float() / 255.0
+                    del t_grp
+
+                    k_mask = filter_sharp_centered_gpu(c_chunk)
+                    if k_mask.any():
+                        valid_crops_list.append(c_chunk[k_mask].cpu())
+                        kept_idx = torch.where(k_mask)[0].tolist()
+                        valid_boxes_list.extend([tuple(b_group[k]) for k in kept_idx])
+                    del c_chunk
+
+            im_pil.close()
+            if not valid_crops_list:
+                continue
+
+            crops_256_cpu = torch.cat(valid_crops_list, dim=0)
+            del valid_crops_list
+
+            probs_sum = torch.zeros((len(valid_boxes_list), 31), dtype=torch.float32)
+            for i in range(0, len(valid_boxes_list), 64):
+                b_raw = crops_256_cpu[i:i+64].to(device)
+                b_flip = torch.flip(b_raw, dims=[3])
+                both_raw = torch.cat([b_raw, b_flip], dim=0)
+                batch_probs = torch.zeros((len(b_raw), 31), dtype=torch.float32)
+
+                for m, m_mean, m_std in zip(models, means_t, stds_t):
+                    both_norm = (both_raw - m_mean) / m_std
+                    with torch.amp.autocast('cuda', enabled=(device.type == 'cuda')):
+                        p1, p2 = F.softmax(m(both_norm), dim=1).chunk(2, dim=0)
+                    batch_probs += ((p1 + p2) * 0.5).float().cpu()
+                    del both_norm
+
+                probs_sum[i:i+64] = batch_probs / len(models)
+                del b_raw, b_flip, both_raw
+
+            crops_224_u8 = None
+            for c in range(30):
+                in_mem = (mem_vec[c] == 1)
+                thresh = conf_in_mem[c] if in_mem else conf_out_mem[c]
+                margin_req = 0.25 if in_mem else 0.45
+                bg_req = 0.08 if in_mem else 0.04
+
+                c_probs = probs_sum[:, c]
+                other_mask = [j for j in range(30) if j != c]
+                second_max = probs_sum[:, other_mask].max(dim=1).values
+                bg_prob = probs_sum[:, 30]
+
+                valid_idx = torch.where(
+                    (c_probs >= thresh) &
+                    ((c_probs - second_max) >= margin_req) &
+                    (bg_prob < bg_req)
+                )[0]
+
+                if len(valid_idx) == 0:
+                    continue
+
+                if crops_224_u8 is None:
+                    crops_224_u8 = (
+                        F.interpolate(crops_256_cpu, size=(224, 224), mode='bilinear', align_corners=False, antialias=True) * 255.0
+                    ).clamp(0, 255).to(torch.uint8)
+
+                order = valid_idx[torch.argsort(c_probs[valid_idx], descending=True)]
+                chosen_boxes = []
+                for idx_t in order:
+                    idx = int(idx_t.item())
+                    box = valid_boxes_list[idx]
+                    if any(compute_iou(box, cb) > 0.25 for cb in chosen_boxes):
+                        continue
+                    chosen_boxes.append(box)
+
+                    buf = io.BytesIO()
+                    Image.fromarray(crops_224_u8[idx].permute(1, 2, 0).numpy()).save(buf, format='PNG', compress_level=3)
+
+                    collected[c].append({
+                        'score': float(c_probs[idx].item()),
+                        'bid': clean_bid,
+                        'in_mem': in_mem,
+                        'box': box,
+                        'png_bytes': buf.getvalue()
+                    })
+                    if len(chosen_boxes) >= 8:
+                        break
+
+                buf_limit = max_quota[c] * 3
+                if len(collected[c]) > buf_limit * 2:
+                    collected[c].sort(key=lambda x: (x['in_mem'], x['score']), reverse=True)
+                    collected[c] = collected[c][:buf_limit]
+
+            del crops_256_cpu, crops_224_u8
+
+            if processed_bqts % 5 == 0 or processed_bqts == 1:
+                total_found = sum(len(v) for v in collected.values())
+                print(f"[{time.time() - t0:5.1f}s] Обработано: {processed_bqts}/{len(df_unique_bqt)} | В буфере: {total_found}")
+
+            if processed_bqts % 50 == 0:
+                gc.collect()
+                torch.save({
+                    'next_row': row_idx + 1,
+                    'processed_bqts': processed_bqts,
+                    'collected': collected
+                }, CHECKPOINT_PATH)
+
+    print(f"\nСканирование завершено за {time.time() - t0:.1f} сек. Всего букетов: {processed_bqts}")
+
+    shutil.rmtree(OUT_REVIEW_DIR, ignore_errors=True)
+    os.makedirs(OUT_REVIEW_DIR, exist_ok=True)
+    saved_items = []
+    print("\n--- Итоги поиска по всем букетам ---")
+    with torch.inference_mode():
+        for c in range(30):
+            items = sorted(collected[c], key=lambda x: (x['in_mem'], x['score']), reverse=True)
+            cls_dir = f'{OUT_REVIEW_DIR}/cls_{c:02d}/new'
+            os.makedirs(cls_dir, exist_ok=True)
+
+            ref_e = ref_embs_by_cls[c].to(device)
+            accepted_embs = []
+            cnt, cnt_out = 0, 0
+
+            for it in items:
+                if cnt >= max_quota[c]:
+                    break
+                im_dec = Image.open(io.BytesIO(it['png_bytes'])).convert('RGB')
+                t_224 = v2.functional.pil_to_tensor(im_dec)
+
+                b_u8 = t_224.unsqueeze(0).to(device)
+                b_f32 = F.interpolate(b_u8.float() / 255.0, size=(256, 256), mode='bilinear', align_corners=False, antialias=True)
+                b_norm = (b_f32 - means_t[0]) / stds_t[0]
+                with torch.amp.autocast('cuda', enabled=(device.type == 'cuda')):
+                    emb = F.normalize(models[0].forward_features(b_norm), dim=1).float()
+
+                if len(ref_e) > 0 and float((emb @ ref_e.T).max().item()) > 0.962:
+                    continue
+                if accepted_embs:
+                    acc_mat = torch.cat(accepted_embs, dim=0)
+                    if float((emb @ acc_mat.T).max().item()) > 0.962:
+                        continue
+
+                accepted_embs.append(emb)
+                tag = 'inM' if it['in_mem'] else 'outM'
+                if not it['in_mem']:
+                    cnt_out += 1
+                cid = f"mix_{tag}_{it['bid']}_{cnt}_cls{c:02d}_{it['score']:.2f}"
+                with open(f'{cls_dir}/{cid}.png', 'wb') as f_out:
+                    f_out.write(it['png_bytes'])
+
+                saved_items.append({
+                    'id': cid,
+                    'target': c,
+                    'bouquet_id': it['bid'],
+                    'in_mem': it['in_mem'],
+                    'box': it['box'],
+                    'score': it['score'],
+                    'image': t_224
+                })
+                cnt += 1
+
+            print(f"Class {c:02d} | Кандидатов: {len(items):3d} -> Сохранено: {cnt:3d} (вне membership: {cnt_out:2d})")
+
+    torch.save(saved_items, OUT_TENSOR_PATH)
+    shutil.make_archive('/kaggle/working/all_bouquets_candidates', 'zip', OUT_REVIEW_DIR)
+    if os.path.exists(CHECKPOINT_PATH):
+        os.remove(CHECKPOINT_PATH)
+    print(f"\nГотово за {time.time() - t0:.1f} сек! Всего сохранено {len(saved_items)} уникальных кандидатов.")
+    display(FileLink('all_bouquets_candidates.zip'))
+
+
+if __name__ == '__main__':
+    main()
