@@ -1,0 +1,491 @@
+"""
+Обучение нейросетевой модели CustomRepVGGA2-v5 с нуля на 31 классах цветов.
+
+Описание пайплайна:
+- Архитектура: CustomRepVGGA2.
+- Данные: очищенный датасет flowers-v5-final (около 11000 изображений, 31 целевых видов),
+  собранный с помощью ручной разметки.
+- Аугментации и балансировка: классово-адаптивные GPU-аугментации (TargetedPetalTint, снижение разрешения 76-136 px, защита резкости), сглаженный WeightedRandomSampler
+  и функция потерь FocalLabelSmoothingLoss.
+- Экспоненциальное скользящее среднее весов (Model EMA, decay=0.995) с сохранением
+  поздних чекпойнтов для последующей сборки Model Soup.
+
+Примечание: скрипт предназначен для запуска в облачной среде Kaggle/Colab; перед локальным
+запуском необходимо написать свои пути к датасету (DEFAULT_DATA_DIR).
+"""
+
+import os
+import copy
+import glob
+import json
+import random
+import shutil
+import types
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+from torchvision.transforms import v2
+from torchvision.transforms.v2 import functional
+
+if not hasattr(torch, '_utils'):
+    torch._utils = types.SimpleNamespace(
+        _element_size=lambda dtype: torch.empty(0, dtype=dtype).element_size()
+    )
+
+KAGGLE_USERNAME = 'konstantin291'
+KAGGLE_KEY = ''
+DATASET_TITLE = 'repvgg-a2-v5-full100-weights'
+DATASET_SLUG = 'konstantin291/repvgg-a2-v5-full100-weights'
+
+DEFAULT_DATA_DIR = '/kaggle/input/datasets/konstantin291/flowers-v5-final'
+SAVE_DIR = '/kaggle/working/repvgg_a2_v5_full100_weights'
+NUM_WORKERS = 2
+
+def seed_everything(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = True
+
+def resolve_data_dir(default_dir):
+    if os.path.exists(f'{default_dir}/dataset.pt'):
+        return default_dir
+    for root in ['/kaggle/working', '/kaggle/input']:
+        matches = glob.glob(f'{root}/**/flowers-v5-final/**/dataset.pt', recursive=True)
+        if matches:
+            return os.path.dirname(matches[0])
+    raise FileNotFoundError("Не найден датасет flowers-v5-final! Подключи его в правой панели Kaggle (Add Input).")
+
+class TargetedPetalTint(nn.Module):
+    def __init__(self, p=0.24):
+        super().__init__()
+        self.p = p
+        self.class_palettes = {
+            0:  [(0.98, 0.70, 0.48), (0.03, 0.62, 0.45)],  # Альстромерия: тёмно-красный, коралловый
+            3:  [(0.93, 0.65, 0.45)],                      # Георгин: мягкий розовый
+            4:  [(0.25, 0.60, 0.50)],                      # Гвоздика: салатовый
+            5:  [(0.96, 0.55, 0.45), (0.07, 0.50, 0.45)],  # Эвкалипт: бордовый и бронзовый
+            7:  [(0.24, 0.55, 0.52)],                      # Гортензия: салатовый
+            9:  [(0.12, 0.12, 0.55)],                      # Лимониум: отбелённый сухоцветный
+            20: [(0.56, 0.52, 0.55), (0.82, 0.48, 0.52)],  # Гипсофила: крашеный голубой и сиреневый
+            22: [(0.11, 0.12, 0.52), (0.93, 0.35, 0.48)],  # Краспедия: отбелённый белый и розовый сухоцвет
+            25: [(0.94, 0.58, 0.45), (0.07, 0.68, 0.45)],  # Калла: розовая и оранжевая воронка
+        }
+
+    @staticmethod
+    def _rgb_to_hsv(rgb):
+        r, g, b = rgb[0], rgb[1], rgb[2]
+        max_c, max_idx = rgb.max(dim=0)
+        min_c = rgb.min(dim=0).values
+        diff = max_c - min_c
+
+        h = torch.zeros_like(max_c)
+        mask = diff > 1e-6
+        r_m = mask & (max_idx == 0)
+        g_m = mask & (max_idx == 1)
+        b_m = mask & (max_idx == 2)
+
+        h[r_m] = (((g[r_m] - b[r_m]) / diff[r_m]) % 6.0) / 6.0
+        h[g_m] = (((b[g_m] - r[g_m]) / diff[g_m]) + 2.0) / 6.0
+        h[b_m] = (((r[b_m] - g[b_m]) / diff[b_m]) + 4.0) / 6.0
+
+        s = torch.where(max_c > 1e-6, diff / max_c.clamp(min=1e-6), torch.zeros_like(max_c))
+        return h, s, max_c
+
+    @staticmethod
+    def _hsv_to_rgb(h, s, v):
+        h6 = (h % 1.0) * 6.0
+        i = torch.floor(h6).long()
+        f = h6 - i.float()
+        p = v * (1.0 - s)
+        q = v * (1.0 - f * s)
+        t = v * (1.0 - (1.0 - f) * s)
+
+        i_mod = i % 6
+        r = torch.where(i_mod == 0, v, torch.where(i_mod == 1, q, torch.where(i_mod == 2, p, torch.where(i_mod == 3, p, torch.where(i_mod == 4, t, v)))))
+        g = torch.where(i_mod == 0, t, torch.where(i_mod == 1, v, torch.where(i_mod == 2, v, torch.where(i_mod == 3, q, torch.where(i_mod == 4, p, p)))))
+        b = torch.where(i_mod == 0, p, torch.where(i_mod == 1, p, torch.where(i_mod == 2, t, torch.where(i_mod == 3, v, torch.where(i_mod == 4, v, q)))))
+        return torch.stack([r, g, b], dim=0).clamp(0.0, 1.0)
+
+    def forward(self, img_u8, cls_id):
+        if cls_id not in self.class_palettes or torch.rand(1).item() > self.p:
+            return img_u8
+
+        rgb = img_u8.float() / 255.0
+        r, g, b = rgb[0], rgb[1], rgb[2]
+        h, s, v = self._rgb_to_hsv(rgb)
+
+        is_dark = (v < 0.25)
+        is_leaf_green = (g > r * 1.07) & (g > b * 1.12) & (v < 0.85) & (cls_id != 5)
+        petal_mask = (~is_dark & ~is_leaf_green).float()
+        petal_mask = F.avg_pool2d(petal_mask.unsqueeze(0).unsqueeze(0), kernel_size=3, stride=1, padding=1).squeeze()
+
+        target_h, target_s, alpha = random.choice(self.class_palettes[cls_id])
+        target_h = (target_h + random.uniform(-0.012, 0.012)) % 1.0
+        target_s = float(np.clip(target_s + random.uniform(-0.05, 0.05), 0.08, 0.85))
+
+        is_white_petal = (s < 0.20) & (v > 0.65)
+        new_h = torch.full_like(h, target_h)
+        new_s = torch.where(
+            is_white_petal,
+            s * 0.35 + target_s * 0.80,
+            s * 0.40 + target_s * 0.60
+        ).clamp(0.0, 1.0)
+
+        recolored_rgb = self._hsv_to_rgb(new_h, new_s, v)
+        blend_w = (petal_mask * alpha).unsqueeze(0)
+        out_rgb = rgb * (1.0 - blend_w) + recolored_rgb * blend_w
+        return (out_rgb.clamp(0.0, 1.0) * 255.0).to(torch.uint8)
+
+class ReflectRandomAffine(nn.Module):
+    def __init__(self, target_size, degrees=45, translate=(0.05, 0.05), scale=(0.92, 1.08), shear=5):
+        super().__init__()
+        self.pad_size = int(target_size * 0.35)
+        self.affine = v2.RandomAffine(degrees=degrees, translate=translate, scale=scale, shear=shear)
+        self.crop = v2.CenterCrop(size=(target_size, target_size))
+
+    def forward(self, image):
+        padded = functional.pad(image, [self.pad_size] * 4, padding_mode='reflect')
+        return self.crop(self.affine(padded))
+
+class RandomDownscaleUpscale(nn.Module):
+    def __init__(self, target_size, min_scale=112, max_scale=160):
+        super().__init__()
+        self.target_size = target_size
+        self.min_scale = min_scale
+        self.max_scale = max_scale
+
+    def forward(self, image):
+        low_res = int(torch.randint(self.min_scale, self.max_scale + 1, (1,)).item())
+        down = functional.resize(image, [low_res, low_res], antialias=True)
+        return functional.resize(down, [self.target_size, self.target_size], antialias=True)
+
+class BatchGPUAugmentation(nn.Module):
+    def __init__(self, target_size, mean, std, is_train=True, clean_prob=0.16):
+        super().__init__()
+        self.target_size = target_size
+        self.is_train = is_train
+        self.clean_prob = clean_prob
+        self.resize = v2.Resize(size=(target_size, target_size), antialias=True)
+
+        self.sharp_detail_classes = {0, 10, 11, 17, 22, 28}
+        self.naturally_small_classes = {5, 6, 8, 9, 14, 18}
+        self.crop_focus_classes = {4, 6, 7, 11, 20}
+
+        self.petal_tint = TargetedPetalTint(p=0.24)
+
+        self.batch_fast_augs = v2.Compose([
+            v2.RandomHorizontalFlip(p=0.5),
+            v2.RandomVerticalFlip(p=0.5),
+        ])
+
+        self.per_item_rot = v2.RandomChoice([
+            v2.RandomRotation((90, 90)),
+            v2.RandomRotation((180, 180)),
+            v2.RandomRotation((270, 270)),
+            ReflectRandomAffine(target_size=target_size)
+        ])
+
+        self.focus_crop = v2.RandomApply([
+            v2.RandomResizedCrop(
+                size=(target_size, target_size),
+                scale=(0.72, 1.0),
+                ratio=(0.92, 1.08),
+                antialias=True
+            )
+        ], p=0.28)
+
+        self.default_jitter = v2.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.14, hue=0.015)
+        self.sharp_jitter = v2.ColorJitter(brightness=0.12, contrast=0.05, saturation=0.16, hue=0.015)
+        self.narcissus_jitter = v2.ColorJitter(brightness=0.12, contrast=0.12, saturation=0.26, hue=0.01)
+        self.glare_safe_jitter = v2.ColorJitter(brightness=0.08, contrast=0.12, saturation=0.12, hue=0.01)
+
+        self.detail_sharpness = v2.RandomAdjustSharpness(sharpness_factor=1.60, p=0.55)
+        self.small_orig_quality = v2.Compose([
+            v2.RandomAdjustSharpness(sharpness_factor=1.40, p=0.40),
+            v2.RandomApply([
+                RandomDownscaleUpscale(target_size=target_size, min_scale=176, max_scale=216)
+            ], p=0.08)
+        ])
+
+        self.large_orig_quality = v2.RandomApply([
+            v2.RandomChoice([
+                v2.RandomAdjustSharpness(sharpness_factor=1.40, p=1.0),
+                v2.GaussianBlur(kernel_size=3, sigma=(0.1, 0.40)),
+                RandomDownscaleUpscale(target_size=target_size, min_scale=120, max_scale=168)
+            ])
+        ], p=0.20)
+
+        self.post_transforms = v2.Compose([
+            v2.ToDtype(dtype=torch.float32, scale=True),
+            v2.Normalize(mean=mean, std=std)
+        ])
+
+    @torch.no_grad()
+    def forward(self, images, targets=None):
+        if images.shape[-1] != self.target_size or images.shape[-2] != self.target_size:
+            images = self.resize(images)
+        if self.is_train:
+            B = images.shape[0]
+            aug_mask = torch.rand(B, device=images.device) >= self.clean_prob
+            if aug_mask.any():
+                aug_imgs = self.batch_fast_augs(images[aug_mask])
+                aug_targets = targets[aug_mask].tolist() if targets is not None else [-1] * aug_imgs.shape[0]
+                out = []
+                for im, cls_id in zip(aug_imgs, aug_targets):
+                    im = self.per_item_rot(im)
+                    if cls_id in self.crop_focus_classes:
+                        im = self.focus_crop(im)
+
+                    im = self.petal_tint(im, cls_id)
+
+                    if cls_id in self.sharp_detail_classes:
+                        im = self.sharp_jitter(im)
+                        im = self.detail_sharpness(im)
+                    elif cls_id == 5:
+                        im = self.glare_safe_jitter(im)
+                    elif cls_id == 27:
+                        im = self.narcissus_jitter(im)
+                    elif cls_id in self.naturally_small_classes:
+                        im = self.default_jitter(im)
+                        im = self.small_orig_quality(im)
+                    else:
+                        im = self.default_jitter(im)
+                        im = self.large_orig_quality(im)
+                    out.append(im)
+                images = images.clone()
+                images[aug_mask] = torch.stack(out, dim=0)
+        return self.post_transforms(images)
+
+class FlowerSubsetDataset(Dataset):
+    def __init__(self, images, targets, weights):
+        self.images = images
+        self.targets = targets
+        self.weights = weights
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, idx):
+        return self.images[idx], self.targets[idx], self.weights[idx]
+
+class RepVGGBlock(nn.Module):
+    def __init__(self, in_ch, out_ch, stride=1):
+        super().__init__()
+        self.act = nn.SiLU(inplace=True)
+        self.conv3x3 = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False),
+            nn.BatchNorm2d(out_ch)
+        )
+        self.conv1x1 = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, padding=0, bias=False),
+            nn.BatchNorm2d(out_ch)
+        )
+        self.identity = nn.BatchNorm2d(in_ch) if (out_ch == in_ch and stride == 1) else None
+
+    def forward(self, x):
+        out = self.conv3x3(x) + self.conv1x1(x)
+        if self.identity is not None:
+            out = out + self.identity(x)
+        return self.act(out)
+
+class CustomRepVGGA2(nn.Module):
+    def __init__(self, num_classes=31, drop_rate=0.32):
+        super().__init__()
+        widths = [96, 192, 384, 1408]
+        depths = [2, 4, 14, 1]
+
+        self.stage0 = RepVGGBlock(3, widths[0], stride=2)
+        self.stage1 = self._make_stage(widths[0], widths[0], depths[0], stride=2)
+        self.stage2 = self._make_stage(widths[0], widths[1], depths[1], stride=2)
+        self.stage3 = self._make_stage(widths[1], widths[2], depths[2], stride=2)
+        self.stage4 = self._make_stage(widths[2], widths[3], depths[3], stride=2)
+
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Dropout(drop_rate),
+            nn.Linear(widths[3], num_classes)
+        )
+
+    def _make_stage(self, in_ch, out_ch, depth, stride):
+        layers = [RepVGGBlock(in_ch, out_ch, stride=stride)]
+        for _ in range(1, depth):
+            layers.append(RepVGGBlock(out_ch, out_ch, stride=1))
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        x = self.stage0(x)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.stage4(x)
+        return self.head(self.pool(x))
+
+class ModelEMA:
+    def __init__(self, model, decay=0.995):
+        self.ema = copy.deepcopy(model).eval()
+        self.decay = decay
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model):
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.mul_(self.decay).add_(msd[k].detach(), alpha=1.0 - self.decay)
+            else:
+                v.copy_(msd[k])
+
+class FocalLabelSmoothingLoss(nn.Module):
+    def __init__(self, gamma=1.5, smoothing=0.04):
+        super().__init__()
+        self.gamma = gamma
+        self.smoothing = smoothing
+
+    def forward(self, logits, targets):
+        num_classes = logits.size(-1)
+        log_probs = F.log_softmax(logits, dim=-1)
+        probs = torch.exp(log_probs)
+        with torch.no_grad():
+            true_dist = torch.full_like(log_probs, self.smoothing / (num_classes - 1))
+            true_dist.scatter_(1, targets.unsqueeze(1), 1.0 - self.smoothing)
+        pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1).clamp(min=1e-6, max=1.0)
+        focal_weight = (1.0 - pt) ** self.gamma
+        ce_loss = -(true_dist * log_probs).sum(dim=-1)
+        return focal_weight * ce_loss
+
+def train_full100(data, epochs=85, warmup_epochs=5, batch_size=32, lr=1.2e-3, save_dir=SAVE_DIR):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+    imgs_u8 = data['images']
+    targets_t = data['targets']
+    q_weights = data['quality_weights']
+
+    n_pix = len(imgs_u8) * imgs_u8.shape[2] * imgs_u8.shape[3]
+    c_sum = torch.zeros(3, dtype=torch.float64)
+    c_sq_sum = torch.zeros(3, dtype=torch.float64)
+    for s in range(0, len(imgs_u8), 512):
+        b = imgs_u8[s:s + 512].to(torch.float64) / 255.0
+        c_sum += b.sum(dim=(0, 2, 3))
+        c_sq_sum += (b * b).sum(dim=(0, 2, 3))
+    mean = (c_sum / n_pix).to(torch.float32).tolist()
+    std = torch.sqrt((c_sq_sum / n_pix) - (c_sum / n_pix) ** 2).to(torch.float32).tolist()
+
+    train_tf = BatchGPUAugmentation(256, mean, std, is_train=True, clean_prob=0.16).to(device)
+    train_ds = FlowerSubsetDataset(imgs_u8, targets_t, q_weights)
+
+    tr_targets_np = targets_t.numpy()
+    tr_q_np = q_weights.numpy()
+    counts = np.maximum(np.bincount(tr_targets_np, minlength=31).astype(np.float64), 1.0)
+    median_cnt = np.median(counts[:30])
+    class_mults = np.clip((median_cnt / counts) ** 0.78, 0.62, 4.5)
+
+    class_mults[1]  *= 0.85
+    class_mults[2]  *= 0.90
+    class_mults[7]  *= 1.15
+    class_mults[11] *= 0.82
+    class_mults[13] *= 0.65
+    class_mults[14] *= 0.92
+    class_mults[16] *= 1.12
+    class_mults[17] *= 0.90
+    class_mults[19] *= 0.80
+    class_mults[25] *= 1.30
+    class_mults[28] *= 1.12
+    class_mults[30] = 0.65
+
+    sw = torch.tensor(class_mults[tr_targets_np] * tr_q_np, dtype=torch.double)
+    sampler = WeightedRandomSampler(weights=sw, num_samples=len(sw), replacement=True)
+
+    kw = dict(num_workers=NUM_WORKERS, pin_memory=True, persistent_workers=(NUM_WORKERS > 0))
+    train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler, drop_last=True, **kw)
+
+    model = CustomRepVGGA2(num_classes=31, drop_rate=0.32).to(device, memory_format=torch.channels_last)
+    ema_model = ModelEMA(model, decay=0.995)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=3e-2)
+    warmup_sched = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs - warmup_epochs, eta_min=1e-5)
+    scheduler = torch.optim.lr_scheduler.SequentialLR(
+        optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs]
+    )
+
+    criterion = FocalLabelSmoothingLoss(gamma=1.5, smoothing=0.04)
+    scaler = torch.amp.GradScaler('cuda', enabled=(device.type == 'cuda'))
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        tr_loss = 0.0
+        seen_samples = 0
+        for imgs, targets, weights in train_loader:
+            targets = targets.to(device, non_blocking=True)
+            imgs = train_tf(imgs.to(device, non_blocking=True), targets=targets).to(memory_format=torch.channels_last)
+            weights = weights.to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast('cuda', enabled=(device.type == 'cuda')):
+                logits = model(imgs)
+                loss = (criterion(logits, targets) * weights).mean()
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            ema_model.update(model)
+            tr_loss += loss.item() * len(targets)
+            seen_samples += len(targets)
+
+        scheduler.step()
+
+        if epoch in (75, 80, 83, epochs):
+            torch.save({
+                'model_state_dict': ema_model.ema.state_dict(),
+                'mean': mean,
+                'std': std,
+                'target_size': 256,
+                'epoch': epoch
+            }, f'{save_dir}/repvgg_a2_v7_full100_ema_ep{epoch}.pt')
+
+        if epoch == 1 or epoch % 5 == 0:
+            print(f"[RepVGG-A2 v7 Full100] Epoch {epoch:02d}/{epochs} | Loss: {tr_loss/max(1, seen_samples):.4f} | LR: {optimizer.param_groups[0]['lr']:.6f}")
+
+    torch.save({
+        'model_state_dict': ema_model.ema.state_dict(),
+        'mean': mean,
+        'std': std,
+        'target_size': 256,
+        'epoch': epochs
+    }, f'{save_dir}/repvgg_a2_v7_full100_ema.pt')
+
+def main():
+    seed_everything(42)
+    shutil.rmtree(SAVE_DIR, ignore_errors=True)
+    os.makedirs(SAVE_DIR, exist_ok=True)
+
+    data_dir = resolve_data_dir(DEFAULT_DATA_DIR)
+    print(f"Загрузка датасета из: {data_dir}")
+    data = torch.load(f'{data_dir}/dataset.pt', weights_only=False)
+
+    train_full100(data, epochs=85, warmup_epochs=5, batch_size=32, lr=1.2e-3, save_dir=SAVE_DIR)
+
+    if KAGGLE_KEY and 'ВСТАВЬ' not in KAGGLE_KEY:
+        os.makedirs('/root/.kaggle', exist_ok=True)
+        with open('/root/.kaggle/kaggle.json', 'w', encoding='utf-8') as f:
+            json.dump({"username": KAGGLE_USERNAME, "key": KAGGLE_KEY}, f)
+        os.chmod('/root/.kaggle/kaggle.json', 0o600)
+
+        meta_json = {"title": DATASET_TITLE, "id": DATASET_SLUG, "licenses": [{"name": "CC0-1.0"}]}
+        with open(f'{SAVE_DIR}/dataset-metadata.json', 'w', encoding='utf-8') as f:
+            json.dump(meta_json, f)
+        res = os.system(f'kaggle datasets create -p {SAVE_DIR}')
+        if res != 0:
+            os.system(f'kaggle datasets version -p {SAVE_DIR} -m "Full100 CustomRepVGGA2 v7 85ep fixed sampler & tint"')
+        print(f"Готово! Веса загружены на Kaggle: https://kaggle.com{DATASET_SLUG}")
+    else:
+        print("Вставь свой API-токен в KAGGLE_KEY для автоматической загрузки весов на Kaggle.")
+
+if __name__ == '__main__':
+    main()
