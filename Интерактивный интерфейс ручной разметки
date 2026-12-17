@@ -30,9 +30,9 @@ CLASS_NAMES = [
     "25: Калла", "26: Гиперикум", "27: Нарцисс", "28: Анемона", "29: Эрингиум"
 ]
 
-BOUQUETS_DIR = r"C:\Users\Никита\Desktop\my_folder\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\bouquets\train"
-CSV_DIR = r"C:\Users\Никита\Desktop\my_folder\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\archive\train_bouquet_membership_onehot"
-OUT_DIR = r"C:\Users\Никита\Desktop\my_folder\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\train_crop_bouquets"
+BOUQUETS_DIR = r"C:\Users\Никита\Desktop\my_folder\something213\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\bouquets\train"
+CSV_DIR = r"C:\Users\Никита\Desktop\my_folder\something213\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\archive\train_bouquet_membership_onehot"
+OUT_DIR = r"C:\Users\Никита\Desktop\my_folder\something213\interesting\programming\ML\something58\folder12\Team project\project3\attempt2\flower-atlas-train\train_crop_bouquets"
 
 
 
